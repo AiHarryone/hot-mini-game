@@ -21,6 +21,11 @@
   #over h2{ margin:0; font-size:30px; letter-spacing:2px; color:#ff6b81; text-shadow:0 0 24px rgba(255,90,120,.6); }
   #over p{ margin:0; color:var(--dim); }
   #over .big{ color:var(--cyan); font-size:34px; font-weight:800; text-shadow:0 0 24px rgba(53,224,255,.5); }
+  #ready{ position:absolute; inset:0; background:rgba(4,7,14,.55); display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:8px; opacity:0; pointer-events:none; transition:opacity .2s; cursor:pointer; }
+  #ready.show{ opacity:1; pointer-events:auto; }
+  #ready h2{ margin:0; font-size:30px; letter-spacing:3px; color:#9af3ff; text-shadow:0 0 26px rgba(53,224,255,.7); }
+  #ready p{ margin:0; color:var(--dim); font-size:14px; }
   button{ font:inherit; color:#04121a; background:linear-gradient(180deg,#7ef0ff,#35e0ff); border:0; border-radius:999px;
     padding:11px 26px; font-weight:800; cursor:pointer; box-shadow:0 8px 26px rgba(53,224,255,.35); }
   button:hover{ filter:brightness(1.08); }
@@ -36,6 +41,10 @@
   </div>
   <div id="stage">
     <canvas id="c"></canvas>
+    <div id="ready">
+      <h2>霓虹隧道</h2>
+      <p>点击屏幕开始</p>
+    </div>
     <div id="over">
       <h2>撞墙了！</h2>
       <p>本局距离</p>
@@ -60,6 +69,7 @@
   const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
   const $score = document.getElementById('score'), $best = document.getElementById('best');
   const $over = document.getElementById('over'), $final = document.getElementById('final');
+  const $ready = document.getElementById('ready');
 
   let dpr = 1;
   function fit() {
@@ -75,17 +85,28 @@
   function proj(x, y, z) { const s = FOV / Math.max(z, 0.05); return [W / 2 + x * s, H / 2 + y * s, s]; }
   function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
 
-  function reset() {
-    state = 'play';
+  function reset(autostart) {
     player = { x: 0, y: 0, vx: 0, vy: 0 };
     obstacles = []; particles = [];
     shake = 0; flash = 0;
-    state = { mode: 'play', dist: 0, speed: BASE_SPEED, nextSpawn: 14, nextGroup: 0 };
+    state = { mode: autostart ? 'play' : 'ready', dist: 0, speed: BASE_SPEED, nextSpawn: 14 };
     $score.textContent = '0';
     $over.classList.remove('show');
-    let best = +(localStorage.getItem('tunnel_best') || 0);
-    $best.textContent = best;
+    $ready.classList.toggle('show', !autostart);
+    $best.textContent = +(localStorage.getItem('tunnel_best') || 0);
     t0 = performance.now();
+  }
+
+  function start() {
+    if (state.mode !== 'ready') return;
+    state.mode = 'play';
+    $ready.classList.remove('show');
+    beep(520, 0.08, 'sine', 0.1);
+  }
+
+  function opposite(a, b) {
+    return (a === 'top' && b === 'bottom') || (a === 'bottom' && b === 'top') ||
+           (a === 'left' && b === 'right') || (a === 'right' && b === 'left');
   }
 
   function spawnGroup() {
@@ -97,13 +118,22 @@
       let side; let guard = 0;
       do { side = sides[(Math.random() * 4) | 0]; guard++; } while (used.has(side) && guard < 10);
       used.add(side);
-      const thick = 0.62, len = 0.85 + Math.random() * 0.75;
+      // 深度可伸到隧道中线（0.55~1.5），这样站中间也会被撞到；
+      // 两个障碍若在相对边，第二个深度压小，保证留出 ≥0.6 的通道。
+      let depth = 0.55 + Math.random() * 0.95;
+      const len = 0.85 + Math.random() * 0.75;
+      const prev = obstacles[obstacles.length - 1];
+      if (prev && prev.z === z && opposite(prev.side, side)) {
+        const span = side === 'top' || side === 'bottom' ? TH * 2 : TW * 2;
+        depth = Math.min(depth, span - prev.depth - 0.65);
+      }
+      depth = Math.max(0.45, depth);
       let bx0, bx1, by0, by1;
-      if (side === 'top') { by0 = -TH; by1 = -TH + thick; const c = (Math.random() * 2 - 1) * (TW - len / 2 - 0.15); bx0 = c - len / 2; bx1 = c + len / 2; }
-      else if (side === 'bottom') { by0 = TH - thick; by1 = TH; const c = (Math.random() * 2 - 1) * (TW - len / 2 - 0.15); bx0 = c - len / 2; bx1 = c + len / 2; }
-      else if (side === 'left') { bx0 = -TW; bx1 = -TW + thick; const c = (Math.random() * 2 - 1) * (TH - len / 2 - 0.15); by0 = c - len / 2; by1 = c + len / 2; }
-      else { bx0 = TW - thick; bx1 = TW; const c = (Math.random() * 2 - 1) * (TH - len / 2 - 0.15); by0 = c - len / 2; by1 = c + len / 2; }
-      obstacles.push({ x0: bx0, x1: bx1, y0: by0, y1: by1, z, thick: 0.55, passed: false });
+      if (side === 'top') { by0 = -TH; by1 = -TH + depth; const c = (Math.random() * 2 - 1) * (TW - len / 2 - 0.15); bx0 = c - len / 2; bx1 = c + len / 2; }
+      else if (side === 'bottom') { by0 = TH - depth; by1 = TH; const c = (Math.random() * 2 - 1) * (TW - len / 2 - 0.15); bx0 = c - len / 2; bx1 = c + len / 2; }
+      else if (side === 'left') { bx0 = -TW; bx1 = -TW + depth; const c = (Math.random() * 2 - 1) * (TH - len / 2 - 0.15); by0 = c - len / 2; by1 = c + len / 2; }
+      else { bx0 = TW - depth; bx1 = TW; const c = (Math.random() * 2 - 1) * (TH - len / 2 - 0.15); by0 = c - len / 2; by1 = c + len / 2; }
+      obstacles.push({ x0: bx0, x1: bx1, y0: by0, y1: by1, z, thick: 0.55, depth, side });
     }
   }
 
@@ -300,7 +330,10 @@
     if (k === 'arrowup' || k === 'w') KEY.up = true;
     if (k === 'arrowdown' || k === 's') KEY.down = true;
     if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' '].includes(k)) e.preventDefault();
-    if ((k === 'enter' || k === ' ') && state.mode === 'dead') reset();
+    if (k === 'enter' || k === ' ') {
+      if (state.mode === 'dead') reset(true);
+      else if (state.mode === 'ready') start();
+    }
   });
   window.addEventListener('keyup', e => {
     const k = e.key.toLowerCase();
@@ -322,7 +355,8 @@
     return [clamp((px - W / 2) / s, -TW + 0.2, TW - 0.2), clamp((py - H / 2) / s, -TH + 0.2, TH - 0.2)];
   }
   function startDrag(e) {
-    if (state.mode === 'dead') return;
+    if (state.mode === 'ready') start();
+    if (state.mode !== 'play') return;
     dragging = true;
     const [px, py] = canvasPos(e);
     const [wx, wy] = toWorld(px, py);
@@ -344,10 +378,11 @@
   canvas.addEventListener('touchstart', e => { e.preventDefault(); startDrag(e); }, { passive: false });
   canvas.addEventListener('touchmove', e => { e.preventDefault(); moveDrag(e); }, { passive: false });
   canvas.addEventListener('touchend', endDrag);
-  document.getElementById('again').addEventListener('click', reset);
+  document.getElementById('again').addEventListener('click', () => reset(true));
+  $ready.addEventListener('pointerdown', e => { e.preventDefault(); start(); });
   window.addEventListener('pointerdown', () => { try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); } catch (e) {} }, { once: true });
 
-  reset();
+  reset(false);
   requestAnimationFrame(loop);
 })();
 </script>
