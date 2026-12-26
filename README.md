@@ -11,6 +11,12 @@ A single-file HTML5 mini game — **Tunnel Rush** style: dodge red blocks in a n
 | Move | `←` `→` `↑` `↓` or `WASD` | drag on the canvas |
 | Restart | `Enter` / `Space` or button | tap **再来一局** |
 
+## Screenshots
+
+![start](screenshots/1_start.png)
+![play](screenshots/2_play.png)
+![game over](screenshots/3_dead.png)
+
 ## Features
 
 - Pure vanilla JS + Canvas 2D, one file (`index.html`), zero dependencies, works offline
