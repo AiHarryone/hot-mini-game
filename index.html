@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Neon Tunnel Rush · 霓虹隧道</title>
+<style>
+  :root{ --bg:#070a12; --ink:#eaf6ff; --dim:#8ea3bd; --cyan:#35e0ff; --violet:#b06bff; }
+  *{ box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body{ margin:0; height:100%; background:radial-gradient(900px 500px at 50% 0%, #0e1830 0%, var(--bg) 60%);
+    color:var(--ink); font-family:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  #app{ min-height:100%; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; padding:12px; }
+  #hud{ display:flex; gap:18px; align-items:center; font-size:14px; color:var(--dim); user-select:none; }
+  #hud b{ color:var(--ink); font-size:19px; }
+  #hud .best b{ color:#ffd24a; }
+  #stage{ position:relative; border-radius:18px; overflow:hidden; box-shadow:0 18px 60px rgba(0,0,0,.6), 0 0 0 1px #1d2b45, 0 0 60px rgba(53,224,255,.12); }
+  canvas{ display:block; width:min(420px, 92vw); height:auto; touch-action:none; cursor:crosshair; }
+  #over{ position:absolute; inset:0; background:rgba(4,7,14,.86); display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:10px; opacity:0; pointer-events:none; transition:opacity .25s; }
+  #over.show{ opacity:1; pointer-events:auto; }
+  #over h2{ margin:0; font-size:30px; letter-spacing:2px; color:#ff6b81; text-shadow:0 0 24px rgba(255,90,120,.6); }
+  #over p{ margin:0; color:var(--dim); }
+  #over .big{ color:var(--cyan); font-size:34px; font-weight:800; text-shadow:0 0 24px rgba(53,224,255,.5); }
+  button{ font:inherit; color:#04121a; background:linear-gradient(180deg,#7ef0ff,#35e0ff); border:0; border-radius:999px;
+    padding:11px 26px; font-weight:800; cursor:pointer; box-shadow:0 8px 26px rgba(53,224,255,.35); }
+  button:hover{ filter:brightness(1.08); }
+  .hint{ color:var(--dim); font-size:13px; text-align:center; line-height:1.7; max-width:420px; }
+  .hint kbd{ background:#16233a; border:1px solid #24395c; border-radius:5px; padding:1px 6px; font-size:12px; color:var(--ink); }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="hud">
+    <span>距离 <b id="score">0</b> m</span>
+    <span class="best">最高 <b id="best">0</b> m</span>
+  </div>
+  <div id="stage">
+    <canvas id="c"></canvas>
+    <div id="over">
+      <h2>撞墙了！</h2>
+      <p>本局距离</p>
+      <div class="big" id="final">0</div>
+      <button id="again">再来一局</button>
+    </div>
+  </div>
+  <div class="hint">
+    躲开隧道壁上的红色障碍，跑得越远越快 · <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> / <kbd>WASD</kbd> 或 拖动屏幕 移动<br>
+    同款玩法：<b>Tunnel Rush</b> · 单文件 HTML5，打开即玩
+  </div>
+</div>
+<script>
+(() => {
+  'use strict';
+  const W = 420, H = 640, FOV = 330;
+  const TW = 1.25, TH = 1.55;            // 隧道半宽 / 半高（世界单位）
+  const PZ = 2.0;                         // 玩家所在 z
+  const PW = 0.30;                        // 玩家方块边长
+  const SPAWN_Z = 46;                     // 障碍生成距离
+  const MAX_SPEED = 34, BASE_SPEED = 11;
+  const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+  const $score = document.getElementById('score'), $best = document.getElementById('best');
+  const $over = document.getElementById('over'), $final = document.getElementById('final');
+
+  let dpr = 1;
+  function fit() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  fit(); window.addEventListener('resize', fit);
+
+  const KEY = { left:false, right:false, up:false, down:false };
+  let state, player, obstacles, particles, shake, flash, t0;
+
+  function proj(x, y, z) { const s = FOV / Math.max(z, 0.05); return [W / 2 + x * s, H / 2 + y * s, s]; }
+  function clamp(v, a, b) { return v < a ? a : (v > b ? b : v); }
+
+  function reset() {
+    state = 'play';
+    player = { x: 0, y: 0, vx: 0, vy: 0 };
+    obstacles = []; particles = [];
+    shake = 0; flash = 0;
+    state = { mode: 'play', dist: 0, speed: BASE_SPEED, nextSpawn: 14, nextGroup: 0 };
+    $score.textContent = '0';
+    $over.classList.remove('show');
+    let best = +(localStorage.getItem('tunnel_best') || 0);
+    $best.textContent = best;
+    t0 = performance.now();
+  }
+
+  function spawnGroup() {
+    const z = SPAWN_Z;
+    const sides = ['top', 'bottom', 'left', 'right'];
+    const n = Math.random() < 0.35 ? 2 : 1;
+    const used = new Set();
+    for (let k = 0; k < n; k++) {
+      let side; let guard = 0;
+      do { side = sides[(Math.random() * 4) | 0]; guard++; } while (used.has(side) && guard < 10);
+      used.add(side);
+      const thick = 0.62, len = 0.85 + Math.random() * 0.75;
+      let bx0, bx1, by0, by1;
+      if (side === 'top') { by0 = -TH; by1 = -TH + thick; const c = (Math.random() * 2 - 1) * (TW - len / 2 - 0.15); bx0 = c - len / 2; bx1 = c + len / 2; }
+      else if (side === 'bottom') { by0 = TH - thick; by1 = TH; const c = (Math.random() * 2 - 1) * (TW - len / 2 - 0.15); bx0 = c - len / 2; bx1 = c + len / 2; }
+      else if (side === 'left') { bx0 = -TW; bx1 = -TW + thick; const c = (Math.random() * 2 - 1) * (TH - len / 2 - 0.15); by0 = c - len / 2; by1 = c + len / 2; }
+      else { bx0 = TW - thick; bx1 = TW; const c = (Math.random() * 2 - 1) * (TH - len / 2 - 0.15); by0 = c - len / 2; by1 = c + len / 2; }
+      obstacles.push({ x0: bx0, x1: bx1, y0: by0, y1: by1, z, thick: 0.55, passed: false });
+    }
+  }
+
+  function overlapPlayer(o) {
+    const px0 = player.x - PW / 2, px1 = player.x + PW / 2;
+    const py0 = player.y - PW / 2, py1 = player.y + PW / 2;
+    return px1 > o.x0 && px0 < o.x1 && py1 > o.y0 && py0 < o.y1;
+  }
+
+  function die() {
+    if (state.mode !== 'play') return;
+    state.mode = 'dead';
+    flash = 1; shake = 10;
+    const d = Math.floor(state.dist);
+    $final.textContent = d + ' m';
+    const best = +(localStorage.getItem('tunnel_best') || 0);
+    if (d > best) localStorage.setItem('tunnel_best', String(d));
+    $best.textContent = Math.max(best, d);
+    $over.classList.add('show');
+    beep(120, 0.5, 'sawtooth', 0.2);
+  }
+
+  // ---------- 音效 ----------
+  let ac = null;
+  function beep(freq, dur, type, vol) {
+    try {
+      ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+      if (ac.state === 'suspended') ac.resume();
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = type; o.frequency.value = freq;
+      g.gain.value = vol; g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + dur);
+      o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + dur);
+    } catch (e) {}
+  }
+
+  // ---------- 物理 ----------
+  function update(dt) {
+    if (state.mode !== 'play') {
+      if (shake > 0.2) shake *= 0.88;
+      if (flash > 0) flash = Math.max(0, flash - dt * 2);
+      return;
+    }
+    // 速度递增
+    state.speed = Math.min(MAX_SPEED, BASE_SPEED + state.dist * 0.022);
+    const dz = state.speed * dt;
+    state.dist += dz;
+    $score.textContent = Math.floor(state.dist);
+
+    // 玩家移动
+    const acc = 9.5, fric = 0.86;
+    const ax = (KEY.right ? 1 : 0) - (KEY.left ? 1 : 0);
+    const ay = (KEY.down ? 1 : 0) - (KEY.up ? 1 : 0);
+    player.vx += ax * acc * dt * 8; player.vy += ay * acc * dt * 8;
+    player.vx *= fric; player.vy *= fric;
+    player.x = clamp(player.x + player.vx * dt, -TW + PW / 2 + 0.06, TW - PW / 2 - 0.06);
+    player.y = clamp(player.y + player.vy * dt, -TH + PW / 2 + 0.06, TH - PW / 2 - 0.06);
+
+    // 障碍前移 + 碰撞
+    for (const o of obstacles) {
+      const prevZ = o.z;
+      o.z -= dz;
+      if (prevZ >= PZ && o.z < PZ && overlapPlayer(o)) { die(); break; }
+    }
+    obstacles = obstacles.filter(o => o.z > 0.3);
+
+    // 生成
+    state.nextSpawn -= dz;
+    if (state.nextSpawn <= 0) {
+      spawnGroup();
+      state.nextSpawn = 6.5 + Math.random() * 4.5;
+    }
+
+    // 粒子（速度线）
+    if (Math.random() < 0.6) {
+      const a = Math.random() * Math.PI * 2, r = 0.5 + Math.random() * 0.9;
+      particles.push({ x: Math.cos(a) * r * TW, y: Math.sin(a) * r * TH, z: 30 + Math.random() * 15, v: 0.6 + Math.random() * 0.8 });
+    }
+    for (const p of particles) p.z -= dz * p.v * 1.6;
+    particles = particles.filter(p => p.z > 0.4);
+
+    if (shake > 0.2) shake *= 0.88;
+    if (flash > 0) flash = Math.max(0, flash - dt * 2);
+  }
+
+  // ---------- 绘制 ----------
+  function rectPath(x0, y0, x1, y1, z) {
+    const a = proj(x0, y0, z), b = proj(x1, y1, z);
+    ctx.rect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+  }
+
+  function draw() {
+    ctx.save();
+    if (shake > 0.2) ctx.translate((Math.random() - .5) * shake, (Math.random() - .5) * shake);
+
+    // 背景
+    const bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#08101f'); bg.addColorStop(0.5, '#050a14'); bg.addColorStop(1, '#02040a');
+    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+    // 隧道尽头光
+    const cg = ctx.createRadialGradient(W / 2, H / 2, 4, W / 2, H / 2, 200);
+    cg.addColorStop(0, 'rgba(80,200,255,.22)'); cg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = cg; ctx.fillRect(0, 0, W, H);
+
+    // 隧道环（从远到近）
+    const maxZ = 44;
+    for (let z = maxZ; z > 0.6; z -= 1.0) {
+      const k = 1 - z / maxZ;                       // 0 远 → 1 近
+      const alpha = 0.05 + 0.5 * k * k;
+      const a = proj(-TW, -TH, z), b = proj(TW, TH, z);
+      ctx.beginPath();
+      ctx.rect(a[0], a[1], b[0] - a[0], b[1] - a[1]);
+      ctx.lineWidth = 1 + 2.2 * k;
+      ctx.strokeStyle = `rgba(${Math.round(60 + 90 * k)},${Math.round(200 + 30 * k)},255,${alpha})`;
+      ctx.stroke();
+    }
+    // 中心十字辅助线
+    ctx.strokeStyle = 'rgba(120,200,255,.10)'; ctx.lineWidth = 1;
+    ctx.beginPath();
+    let p1 = proj(-TW, 0, 1.2), p2 = proj(TW, 0, 1.2), p3 = proj(0, -TH, 1.2), p4 = proj(0, TH, 1.2);
+    ctx.moveTo(p1[0], p1[1]); ctx.lineTo(p2[0], p2[1]);
+    ctx.moveTo(p3[0], p3[1]); ctx.lineTo(p4[0], p4[1]);
+    ctx.stroke();
+
+    // 速度线粒子
+    for (const p of particles) {
+      const s = proj(p.x, p.y, p.z);
+      const r = Math.max(0.6, 2.2 * (1 - p.z / 46));
+      ctx.fillStyle = `rgba(120,220,255,${0.10 + 0.25 * (1 - p.z / 46)})`;
+      ctx.beginPath(); ctx.arc(s[0], s[1], r, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // 障碍（从远到近）
+    const sorted = obstacles.slice().sort((a, b) => b.z - a.z);
+    for (const o of sorted) {
+      const zf = o.z, zb = o.z + o.thick;
+      if (zf < 0.6) continue;
+      const near = 1 - clamp(zf / maxZ, 0, 1);
+      // 侧面（近端面 + 连线）
+      const f0 = proj(o.x0, o.y0, zf), f1 = proj(o.x1, o.y1, zf);
+      const b0 = proj(o.x0, o.y0, zb), b1 = proj(o.x1, o.y1, zb);
+      ctx.beginPath();
+      ctx.rect(f0[0], f0[1], f1[0] - f0[0], f1[1] - f0[1]);
+      ctx.fillStyle = `rgba(255,70,105,${0.22 + 0.55 * near})`;
+      ctx.fill();
+      ctx.lineWidth = 1 + 1.6 * near;
+      ctx.strokeStyle = `rgba(255,140,170,${0.35 + 0.55 * near})`;
+      ctx.stroke();
+      // 4 条棱连到远端面
+      ctx.beginPath();
+      const F = [[f0[0], f0[1]], [f1[0], f0[1]], [f1[0], f1[1]], [f0[0], f1[1]]];
+      const B = [[b0[0], b0[1]], [b1[0], b0[1]], [b1[0], b1[1]], [b0[0], b1[1]]];
+      for (let i = 0; i < 4; i++) { ctx.moveTo(F[i][0], F[i][1]); ctx.lineTo(B[i][0], B[i][1]); }
+      ctx.strokeStyle = `rgba(255,110,140,${0.12 + 0.3 * near})`;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    // 玩家方块（霓虹青）
+    if (state.mode !== 'dead') {
+      const s = proj(player.x, player.y, PZ);
+      const hs = (PW / 2) * s[2];
+      ctx.save();
+      ctx.shadowColor = 'rgba(53,224,255,.9)'; ctx.shadowBlur = 18;
+      ctx.fillStyle = '#9af3ff';
+      ctx.beginPath(); ctx.roundRect(s[0] - hs, s[1] - hs, hs * 2, hs * 2, Math.max(2, hs * 0.22)); ctx.fill();
+      ctx.strokeStyle = '#eafcff'; ctx.lineWidth = 1.4; ctx.stroke();
+      ctx.restore();
+    }
+
+    // 速度感：边缘暗角
+    const vg = ctx.createRadialGradient(W / 2, H / 2, H * 0.28, W / 2, H / 2, H * 0.72);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,.55)');
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+    if (flash > 0) { ctx.fillStyle = `rgba(255,60,90,${flash * 0.35})`; ctx.fillRect(0, 0, W, H); }
+    ctx.restore();
+  }
+
+  function loop(now) {
+    const dt = Math.min(0.05, (now - (loop.last || now)) / 1000);
+    loop.last = now;
+    let acc = (loop.acc || 0) + dt;
+    while (acc >= 1 / 120) { update(1 / 120); acc -= 1 / 120; }
+    loop.acc = acc;
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // ---------- 输入 ----------
+  window.addEventListener('keydown', e => {
+    const k = e.key.toLowerCase();
+    if (k === 'arrowleft' || k === 'a') KEY.left = true;
+    if (k === 'arrowright' || k === 'd') KEY.right = true;
+    if (k === 'arrowup' || k === 'w') KEY.up = true;
+    if (k === 'arrowdown' || k === 's') KEY.down = true;
+    if (['arrowleft', 'arrowright', 'arrowup', 'arrowdown', ' '].includes(k)) e.preventDefault();
+    if ((k === 'enter' || k === ' ') && state.mode === 'dead') reset();
+  });
+  window.addEventListener('keyup', e => {
+    const k = e.key.toLowerCase();
+    if (k === 'arrowleft' || k === 'a') KEY.left = false;
+    if (k === 'arrowright' || k === 'd') KEY.right = false;
+    if (k === 'arrowup' || k === 'w') KEY.up = false;
+    if (k === 'arrowdown' || k === 's') KEY.down = false;
+  });
+
+  // 触摸/鼠标：按住拖动 = 目标位置跟随
+  let dragging = false, dragOffset = null;
+  function canvasPos(e) {
+    const r = canvas.getBoundingClientRect();
+    const p = e.touches ? e.touches[0] : e;
+    return [(p.clientX - r.left) * (W / r.width), (p.clientY - r.top) * (H / r.height)];
+  }
+  function toWorld(px, py) {
+    const s = FOV / PZ;
+    return [clamp((px - W / 2) / s, -TW + 0.2, TW - 0.2), clamp((py - H / 2) / s, -TH + 0.2, TH - 0.2)];
+  }
+  function startDrag(e) {
+    if (state.mode === 'dead') return;
+    dragging = true;
+    const [px, py] = canvasPos(e);
+    const [wx, wy] = toWorld(px, py);
+    dragOffset = [wx - player.x, wy - player.y];
+  }
+  function moveDrag(e) {
+    if (!dragging || state.mode === 'dead') return;
+    e.preventDefault();
+    const [px, py] = canvasPos(e);
+    const [wx, wy] = toWorld(px, py);
+    const tx = wx - dragOffset[0], ty = wy - dragOffset[1];
+    player.vx = (tx - player.x) * 60;
+    player.vy = (ty - player.y) * 60;
+  }
+  function endDrag() { dragging = false; }
+  canvas.addEventListener('pointerdown', startDrag);
+  canvas.addEventListener('pointermove', moveDrag);
+  window.addEventListener('pointerup', endDrag);
+  canvas.addEventListener('touchstart', e => { e.preventDefault(); startDrag(e); }, { passive: false });
+  canvas.addEventListener('touchmove', e => { e.preventDefault(); moveDrag(e); }, { passive: false });
+  canvas.addEventListener('touchend', endDrag);
+  document.getElementById('again').addEventListener('click', reset);
+  window.addEventListener('pointerdown', () => { try { ac = ac || new (window.AudioContext || window.webkitAudioContext)(); if (ac.state === 'suspended') ac.resume(); } catch (e) {} }, { once: true });
+
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
